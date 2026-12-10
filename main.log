@@ -1,0 +1,1 @@
+[2026-12-10T15:44:18+00:00] PDO: SQLSTATE[HY000] [1045] Access denied for user 'REPLACE_WITH_DB_USER'@'localhost' (using password: YES) in C:\wamp64\www\task-manager-php\main.php on line 497

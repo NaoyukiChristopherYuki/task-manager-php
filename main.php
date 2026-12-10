@@ -13,11 +13,15 @@
 // - Responses are JSON consumed by main.js
 //   (PO, sections 3.2, 8).
 // - Requires PHP 8.1 or later (A1).
+// - Diagnostic logging is enabled so the cause of
+//   a database error can be read from main.log.
+//   Remove log_diagnostic and its two calls once
+//   the issue is fixed (see Change summary).
 //
 // Clean Code structure:
 // 1. Configuration constants
-// 2. Domain helpers (validation)
-// 3. Data access layer (Tasks repository)
+// 2. HTTP and validation helpers
+// 3. Data access layer (TaskRepository)
 // 4. Application layer (dispatch)
 // 5. Entry point
 // ==============================================
@@ -171,10 +175,10 @@ function require_valid_sort_key(mixed $value): string
 
 // -- 3. Data access layer ---------------------------------
 
-// Encapsulates every SQL statement for the tasks table.
-// All user-supplied values are bound. The ORDER BY
-// fragment is chosen from a fixed match, never built
-// from user text (PO, sections 5.7, 7).
+// Encapsulates every SQL statement for the tasks
+// table. All user-supplied values are bound. The
+// ORDER BY fragment is chosen from a fixed match,
+// never built from user text (PO, 5.7, 7).
 final class TaskRepository
 {
     public function __construct(private PDO $pdo)
@@ -445,7 +449,11 @@ function handle_delete(TaskRepository $repo, array $input): void
     respond_ok('Task deleted.');
 }
 
-function dispatch(TaskRepository $repo, string $action, array $input): void
+function dispatch(
+    TaskRepository $repo,
+    string $action,
+    array $input
+): void
 {
     match ($action)
     {
@@ -498,6 +506,23 @@ function connect(): PDO
     );
 }
 
+// Write a diagnostic line to a server-side log. The
+// client never sees this text (PO, section 7). Remove
+// this function and its calls once the issue is fixed.
+function log_diagnostic(string $label, Throwable $error): void
+{
+    $line = sprintf(
+        "[%s] %s: %s in %s on line %d\n",
+        date('c'),
+        $label,
+        $error->getMessage(),
+        $error->getFile(),
+        $error->getLine()
+    );
+
+    error_log($line, 3, __DIR__ . '/main.log');
+}
+
 try
 {
     $input = read_request();
@@ -508,9 +533,11 @@ try
 }
 catch (PDOException $e)
 {
+    log_diagnostic('PDO', $e);
     respond_error('A database error occurred.', 500);
 }
 catch (Throwable $e)
 {
+    log_diagnostic('General', $e);
     respond_error('An unexpected error occurred.', 500);
 }
