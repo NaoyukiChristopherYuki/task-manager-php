@@ -13,32 +13,48 @@
 // - Responses are JSON consumed by main.js
 //   (PO, sections 3.2, 8).
 // - Requires PHP 8.1 or later (A1).
-// - Diagnostic logging is enabled so the cause of
-//   a database error can be read from main.log.
-//   Remove log_diagnostic and its two calls once
-//   the issue is fixed (see Change summary).
+// - Credentials may be supplied through environment
+//   variables (addresses F-002 in part). Constants
+//   remain as a local fallback.
+// - Diagnostic log is written outside the web root
+//   (addresses F-003).
+// - Security headers are emitted on every response
+//   (addresses F-005).
+// - Description length is bounded (addresses F-006).
 //
 // Clean Code structure:
-// 1. Configuration constants
-// 2. HTTP and validation helpers
-// 3. Data access layer (TaskRepository)
-// 4. Application layer (dispatch)
-// 5. Entry point
+// 1. Configuration
+// 2. HTTP helpers and security headers
+// 3. Validation helpers
+// 4. Data access layer (TaskRepository)
+// 5. Application layer (dispatch)
+// 6. Entry point
 // ==============================================
 
 declare(strict_types=1);
 
 // -- 1. Configuration -------------------------------------
 
-// Replace placeholders with real credentials (A6).
-// Never sent to the client (PO, section 7).
-const DB_HOST = '127.0.0.1';
-const DB_PORT = '3306';
-const DB_NAME = 'db_task_manager_main';
-const DB_USER = 'REPLACE_WITH_DB_USER';
-const DB_PASS = 'REPLACE_WITH_DB_PASSWORD';
+// Fallback values used when the environment does not
+// supply the corresponding variable. Replace the
+// placeholders for local use, or set the environment
+// variables (TM_DB_HOST, TM_DB_PORT, TM_DB_NAME,
+// TM_DB_USER, TM_DB_PASS). Environment variables
+// take precedence (F-002, partial).
+function env_or(string $name, string $fallback): string
+{
+    $value = getenv($name);
+
+    if ($value === false || $value === '')
+    {
+        return $fallback;
+    }
+
+    return $value;
+}
 
 const MAX_TITLE_LENGTH = 255; // Matches schema (A4).
+const MAX_DESCRIPTION_LENGTH = 5000; // F-006.
 
 const ALLOWED_PRIORITIES = [1, 2, 3]; // PO, section 4.1.
 const ALLOWED_COMPLETION_FILTERS =
@@ -46,11 +62,20 @@ const ALLOWED_COMPLETION_FILTERS =
 const ALLOWED_SORT_KEYS =
     ['due_date', 'priority', 'created_at']; // PO, 5.7.
 
-// -- 2. HTTP and validation helpers -----------------------
+// -- 2. HTTP helpers and security headers -----------------
 
-// Send a JSON response and terminate.
+// Headers that do not change legitimate local behavior
+// but reduce common browser-side risks (F-005).
+function emit_security_headers(): void
+{
+    header('X-Content-Type-Options: nosniff');
+    header('X-Frame-Options: DENY');
+    header('Referrer-Policy: no-referrer');
+}
+
 function respond_json(array $payload, int $status = 200): void
 {
+    emit_security_headers();
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
     echo json_encode($payload);
@@ -81,8 +106,8 @@ function respond_ok(
     );
 }
 
-// Trim and validate the title. Returns the cleaned
-// string or sends a 422 response.
+// -- 3. Validation helpers --------------------------------
+
 function require_valid_title(mixed $value): string
 {
     $title = trim((string) $value);
@@ -100,6 +125,24 @@ function require_valid_title(mixed $value): string
     return $title;
 }
 
+// F-006: bound description length. Empty becomes null.
+function parse_description(mixed $value): ?string
+{
+    $text = trim((string) $value);
+
+    if ($text === '')
+    {
+        return null;
+    }
+
+    if (mb_strlen($text) > MAX_DESCRIPTION_LENGTH)
+    {
+        respond_error('Description is too long.', 422);
+    }
+
+    return $text;
+}
+
 function require_valid_priority(mixed $value): int
 {
     $priority = (int) $value;
@@ -112,8 +155,6 @@ function require_valid_priority(mixed $value): int
     return $priority;
 }
 
-// Returns null for empty input, a YYYY-MM-DD string
-// otherwise. Rejects impossible dates.
 function parse_due_date(mixed $value): ?string
 {
     if ($value === null)
@@ -150,7 +191,6 @@ function require_valid_completion(mixed $value): string
     return $completion;
 }
 
-// Returns null for "any". Otherwise a validated int.
 function parse_priority_filter(mixed $value): ?int
 {
     if ($value === null || $value === '' || $value === 'any')
@@ -173,19 +213,14 @@ function require_valid_sort_key(mixed $value): string
     return $key;
 }
 
-// -- 3. Data access layer ---------------------------------
+// -- 4. Data access layer ---------------------------------
 
-// Encapsulates every SQL statement for the tasks
-// table. All user-supplied values are bound. The
-// ORDER BY fragment is chosen from a fixed match,
-// never built from user text (PO, 5.7, 7).
 final class TaskRepository
 {
     public function __construct(private PDO $pdo)
     {
     }
 
-    // Sort fragment chosen by whitelisted key.
     private function orderBy(string $sortKey): string
     {
         $secondary = match ($sortKey)
@@ -195,13 +230,11 @@ final class TaskRepository
             'created_at' => 'created_at DESC, id DESC',
         };
 
-        // Completed tasks always sort last (PO, 5.2).
         return
             'CASE WHEN is_completed = 0 THEN 0 ELSE 1 END ASC, '
             . $secondary;
     }
 
-    // Filter fragments chosen from fixed sets.
     private function whereClause(
         string $completion,
         ?int $priority
@@ -355,7 +388,7 @@ final class TaskRepository
     }
 }
 
-// -- 4. Application layer (dispatch) ----------------------
+// -- 5. Application layer (dispatch) ----------------------
 
 function require_existing_task(TaskRepository $repo, int $id): void
 {
@@ -385,16 +418,11 @@ function handle_list(TaskRepository $repo, array $input): void
 function handle_create(TaskRepository $repo, array $input): void
 {
     $title = require_valid_title($input['title'] ?? '');
-    $description = trim((string) ($input['description'] ?? ''));
+    $description = parse_description($input['description'] ?? '');
     $priority = require_valid_priority($input['priority'] ?? 2);
     $dueDate = parse_due_date($input['due_date'] ?? null);
 
-    $id = $repo->create(
-        $title,
-        $description === '' ? null : $description,
-        $priority,
-        $dueDate
-    );
+    $id = $repo->create($title, $description, $priority, $dueDate);
 
     respond_ok('Task created.', ['id' => $id], 201);
 }
@@ -413,9 +441,8 @@ function handle_update(TaskRepository $repo, array $input): void
 
     if (array_key_exists('description', $input))
     {
-        $description = trim((string) $input['description']);
         $fields['description'] =
-            $description === '' ? null : $description;
+            parse_description($input['description']);
     }
 
     if (array_key_exists('priority', $input))
@@ -466,7 +493,7 @@ function dispatch(
     };
 }
 
-// -- 5. Entry point ---------------------------------------
+// -- 6. Entry point ---------------------------------------
 
 function read_request(): array
 {
@@ -489,15 +516,15 @@ function connect(): PDO
 {
     $dsn = sprintf(
         'mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4',
-        DB_HOST,
-        DB_PORT,
-        DB_NAME
+        env_or('TM_DB_HOST', '127.0.0.1'),
+        env_or('TM_DB_PORT', '3306'),
+        env_or('TM_DB_NAME', 'db_task_manager_main')
     );
 
     return new PDO(
         $dsn,
-        DB_USER,
-        DB_PASS,
+        env_or('TM_DB_USER', 'REPLACE_WITH_DB_USER'),
+        env_or('TM_DB_PASS', 'REPLACE_WITH_DB_PASSWORD'),
         [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
@@ -506,11 +533,21 @@ function connect(): PDO
     );
 }
 
-// Write a diagnostic line to a server-side log. The
-// client never sees this text (PO, section 7). Remove
-// this function and its calls once the issue is fixed.
+// Write a diagnostic line outside the web root (F-003).
+// The client never sees this text (PO, section 7).
+// Override the path with TM_LOG_PATH if needed. Remove
+// this function and its two calls once the cause of
+// any persistent failure has been resolved.
 function log_diagnostic(string $label, Throwable $error): void
 {
+    $path = getenv('TM_LOG_PATH');
+
+    if ($path === false || $path === '')
+    {
+        $path = sys_get_temp_dir() . DIRECTORY_SEPARATOR
+            . 'task-manager-php.log';
+    }
+
     $line = sprintf(
         "[%s] %s: %s in %s on line %d\n",
         date('c'),
@@ -520,7 +557,7 @@ function log_diagnostic(string $label, Throwable $error): void
         $error->getLine()
     );
 
-    error_log($line, 3, __DIR__ . '/main.log');
+    error_log($line, 3, $path);
 }
 
 try

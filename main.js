@@ -7,15 +7,17 @@
 // Additional notes:
 // - JSON contract: { success, message, data }.
 //   The "list" action returns data.tasks and
-//   data.overdue.
+//   data.overdue (matches main.php).
 // - Task text is written with textContent, never
 //   innerHTML (PO, section 7).
 // - Requests use fetch (PO, section 9).
+// - Description length is bounded on the client to
+//   match the server bound (F-006).
 // - Allman braces are used.
 //
 // Clean Code structure:
 // 1. Constants and DOM references
-// 2. Small utilities (message, formatting)
+// 2. Small utilities
 // 3. API layer
 // 4. Rendering layer
 // 5. Event handlers
@@ -27,6 +29,11 @@
 // -- 1. Constants and DOM references ----------------------
 
 const ENDPOINT = 'main.php';
+
+// Bounds that mirror main.php (F-006). The server is
+// still authoritative (PO, section 6).
+const MAX_TITLE_LENGTH = 255;
+const MAX_DESCRIPTION_LENGTH = 5000;
 
 const PRIORITY_LABELS = Object.freeze(
     {
@@ -64,12 +71,15 @@ function priorityLabel(value)
     return PRIORITY_LABELS[Number(value)] || 'Unknown';
 }
 
+// Write a status message and toggle the error class.
+// textContent is used so no markup is interpreted.
 function setMessage(element, text, isError)
 {
     element.textContent = text;
     element.classList.toggle('error', Boolean(isError));
 }
 
+// Read the current filter and sort state.
 function currentState()
 {
     return {
@@ -79,8 +89,11 @@ function currentState()
     };
 }
 
-// Compare a task due date to today using local time.
-// Used for display styling only (PO, section 5.8).
+// A task is overdue when it is incomplete and its due
+// date is earlier than today (PO, section 5.8). The
+// comparison uses the client date for display only,
+// and the server count remains the source of truth
+// (see audit finding F-007).
 function isOverdue(task)
 {
     if (Number(task.is_completed) === 1 || !task.due_date)
@@ -98,6 +111,9 @@ function isOverdue(task)
 
 // -- 3. API layer -----------------------------------------
 
+// Send a request to main.php and return the parsed
+// JSON body. Network and parse failures are raised as
+// thrown errors so callers can report them.
 async function request(action, payload)
 {
     let response;
@@ -274,6 +290,9 @@ function resetForm()
     setMessage(elements.formMessage, '', false);
 }
 
+// Client-side validation before submit (PO, section 3.3).
+// The server remains authoritative (PO, section 6). The
+// description bound mirrors main.php (F-006).
 function validateForm()
 {
     const title = elements.title.value.trim();
@@ -283,9 +302,16 @@ function validateForm()
         return 'Title is required.';
     }
 
-    if (title.length > 255)
+    if (title.length > MAX_TITLE_LENGTH)
     {
         return 'Title is too long.';
+    }
+
+    const description = elements.description.value.trim();
+
+    if (description.length > MAX_DESCRIPTION_LENGTH)
+    {
+        return 'Description is too long.';
     }
 
     return '';
